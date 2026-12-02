@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LightGBM: 分割ゲイン</title>
+</head>
+<body>
+<style>
+  body { margin: 0; padding: 12px; background: #fff; color: #1f2937;
+         font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-size: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 8px; }
+  label { display: flex; align-items: center; gap: 6px; }
+  input[type=range] { width: 150px; }
+  canvas { width: 100%; display: block; border: 1px solid #e5e7eb; border-radius: 6px; margin-top: 6px; }
+  table { border-collapse: collapse; margin-top: 8px; width: 100%; font-variant-numeric: tabular-nums; }
+  td, th { border: 1px solid #e5e7eb; padding: 3px 6px; text-align: right; }
+  th { background: #f9fafb; font-weight: 600; }
+  td:first-child, th:first-child { text-align: left; }
+  .gain { font-size: 16px; font-weight: 700; margin-top: 8px; }
+  .note { color: #6b7280; font-size: 12px; margin-top: 4px; }
+  button { padding: 3px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+  .L { color: #2563eb; } .R { color: #d97706; }
+</style>
+
+<div class="row">
+  <label>損失
+    <select id="loss">
+      <option value="l2">二乗誤差</option>
+      <option value="logloss">logloss</option>
+    </select>
+  </label>
+  <label>データ
+    <select id="preset">
+      <option value="four">記事の例（4点）</option>
+      <option value="rand">ランダム（30点）</option>
+    </select>
+  </label>
+  <button id="reroll">データを引き直す</button>
+</div>
+<div class="row">
+  <label>閾値 <input id="th" type="range" min="0" max="2" value="1" step="1"> <span id="thv"></span></label>
+  <label>λ (lambda_l2) <input id="lam" type="range" min="0" max="10" value="1" step="0.1"> <span id="lamv"></span></label>
+  <button id="best">最大ゲインへ</button>
+</div>
+
+<canvas id="c1" height="200"></canvas>
+<canvas id="c2" height="110"></canvas>
+
+<table>
+  <tr><th></th><th>n</th><th>G = Σg</th><th>H = Σh</th><th>w* = −G/(H+λ)</th></tr>
+  <tr class="L"><td>左</td><td id="nL"></td><td id="GL"></td><td id="HL"></td><td id="wL"></td></tr>
+  <tr class="R"><td>右</td><td id="nR"></td><td id="GR"></td><td id="HR"></td><td id="wR"></td></tr>
+  <tr><td>親</td><td id="nP"></td><td id="GP"></td><td id="HP"></td><td id="wP"></td></tr>
+</table>
+<div class="gain" id="gain"></div>
+<div class="note">Gain = ½[G<sub>L</sub>²/(H<sub>L</sub>+λ) + G<sub>R</sub>²/(H<sub>R</sub>+λ) − G²/(H+λ)]。LightGBM の split_gain はこの 2 倍の値を表示します。
+上の図の点線は初期予測 F<sub>0</sub>、実線は木を 1 本足した後（η = 1）の予測です。</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const sigmoid = z => 1 / (1 + Math.exp(-z));
+let seed = 1;
+const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const randn = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+
+let X = [], Y = [];
+function makeData() {
+  const loss = $("loss").value, preset = $("preset").value;
+  if (preset === "four") {
+    X = [1, 2, 3, 4];
+    Y = loss === "l2" ? [1, 2, 6, 7] : [0, 0, 1, 1];
+  } else {
+    X = []; Y = [];
+    for (let i = 0; i < 30; i++) {
+      const x = rand() * 10;
+      X.push(x);
+      if (loss === "l2") Y.push((x < 4 ? 2 : x < 7 ? 6 : 4) + randn() * 1.2);
+      else Y.push(rand() < sigmoid((x - 5) * 1.2) ? 1 : 0);
+    }
+  }
+  const idx = X.map((_, i) => i).sort((a, b) => X[a] - X[b]);
+  X = idx.map(i => X[i]); Y = idx.map(i => Y[i]);
+  $("th").max = X.length - 2;
+  $("th").value = Math.floor((X.length - 2) / 2);
+}
+
+function compute() {
+  const loss = $("loss").value, lam = +$("lam").value;
+  const n = X.length, ybar = Y.reduce((a, b) => a + b, 0) / n;
+  const F0 = loss === "l2" ? ybar : Math.log(Math.min(Math.max(ybar, 1e-6), 1 - 1e-6) / (1 - Math.min(Math.max(ybar, 1e-6), 1 - 1e-6)));
+  const g = [], h = [];
+  for (let i = 0; i < n; i++) {
+    if (loss === "l2") { g.push(F0 - Y[i]); h.push(1); }
+    else { const p = sigmoid(F0); g.push(p - Y[i]); h.push(p * (1 - p)); }
+  }
+  const G = g.reduce((a, b) => a + b, 0), H = h.reduce((a, b) => a + b, 0);
+  const score = (G, H) => G * G / (H + lam);
+  const splits = [];
+  let GL = 0, HL = 0;
+  for (let k = 0; k < n - 1; k++) {
+    GL += g[k]; HL += h[k];
+    const GR = G - GL, HR = H - HL;
+    splits.push({ k, thr: (X[k] + X[k + 1]) / 2, GL, HL, GR, HR, nL: k + 1, nR: n - k - 1,
+                  gain: 0.5 * (score(GL, HL) + score(GR, HR) - score(G, H)) });
+  }
+  return { loss, lam, F0, g, h, G, H, splits, n };
+}
+
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = +cv.getAttribute("height");
+  cv.width = w * dpr; cv.height = hgt * dpr; cv.style.height = hgt + "px";
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, hgt); ctx.font = "11px sans-serif";
+  return { ctx, w, h: hgt };
+}
+const f3 = v => (Math.abs(v) < 5e-4 ? 0 : v).toFixed(3);
+
+function draw() {
+  const r = compute(), s = r.splits[+$("th").value];
+  const wL = -s.GL / (s.HL + r.lam), wR = -s.GR / (s.HR + r.lam), wP = -r.G / (r.H + r.lam);
+  $("thv").textContent = s.thr.toFixed(2);
+  $("lamv").textContent = (+$("lam").value).toFixed(1);
+  $("nL").textContent = s.nL; $("nR").textContent = s.nR; $("nP").textContent = r.n;
+  $("GL").textContent = f3(s.GL); $("HL").textContent = f3(s.HL); $("wL").textContent = f3(wL);
+  $("GR").textContent = f3(s.GR); $("HR").textContent = f3(s.HR); $("wR").textContent = f3(wR);
+  $("GP").textContent = f3(r.G); $("HP").textContent = f3(r.H); $("wP").textContent = f3(wP);
+  const best = r.splits.reduce((a, b) => (b.gain > a.gain ? b : a));
+  $("gain").textContent = `Gain = ${s.gain.toFixed(3)}（最大 ${best.gain.toFixed(3)} @ 閾値 ${best.thr.toFixed(2)}）`;
+
+  // 上段：データと予測
+  { const { ctx, w, h } = setupCanvas($("c1")), pad = 28;
+    const xmin = X[0] - 0.5, xmax = X[X.length - 1] + 0.5;
+    const toP = v => r.loss === "l2" ? v : sigmoid(v);
+    const preds = [toP(r.F0 + wL), toP(r.F0 + wR), toP(r.F0)];
+    let ymin = Math.min(...Y, ...preds), ymax = Math.max(...Y, ...preds);
+    const m = (ymax - ymin) * 0.12 || 0.5; ymin -= m; ymax += m;
+    const px = x => pad + (x - xmin) / (xmax - xmin) * (w - pad - 8);
+    const py = y => h - 18 - (y - ymin) / (ymax - ymin) * (h - 28);
+    ctx.fillStyle = "#6b7280"; ctx.fillText(r.loss === "l2" ? "y / 予測" : "y / 予測確率 p", 4, 11);
+    ctx.strokeStyle = "#9ca3af"; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(px(xmin), py(toP(r.F0))); ctx.lineTo(px(xmax), py(toP(r.F0))); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "#111827"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(px(s.thr), 14); ctx.lineTo(px(s.thr), h - 18); ctx.stroke();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#2563eb"; ctx.beginPath(); ctx.moveTo(px(xmin), py(preds[0])); ctx.lineTo(px(s.thr), py(preds[0])); ctx.stroke();
+    ctx.strokeStyle = "#d97706"; ctx.beginPath(); ctx.moveTo(px(s.thr), py(preds[1])); ctx.lineTo(px(xmax), py(preds[1])); ctx.stroke();
+    ctx.lineWidth = 1;
+    X.forEach((x, i) => {
+      ctx.fillStyle = x < s.thr ? "#2563eb" : "#d97706";
+      ctx.beginPath(); ctx.arc(px(x), py(Y[i]), 4.5, 0, 2 * Math.PI); ctx.fill();
+    });
+    ctx.fillStyle = "#6b7280"; ctx.fillText("x", w - 14, h - 4);
+  }
+  // 下段：閾値ごとのゲイン
+  { const { ctx, w, h } = setupCanvas($("c2")), pad = 28;
+    const gmax = Math.max(...r.splits.map(s => s.gain), 1e-9);
+    const bw = (w - pad - 8) / r.splits.length;
+    ctx.fillStyle = "#6b7280"; ctx.fillText("閾値ごとの Gain（クリックで選択）", 4, 11);
+    r.splits.forEach((sp, i) => {
+      const bh = Math.max(sp.gain, 0) / gmax * (h - 30);
+      ctx.fillStyle = i === s.k ? "#111827" : sp === best ? "#10b981" : "#cbd5e1";
+      ctx.fillRect(pad + i * bw + 1, h - 12 - bh, Math.max(bw - 2, 1), bh);
+    });
+  }
+}
+
+$("c2").addEventListener("click", e => {
+  const rect = $("c2").getBoundingClientRect(), pad = 28;
+  const n = X.length - 1, bw = (rect.width - pad - 8) / n;
+  const i = Math.floor((e.clientX - rect.left - pad) / bw);
+  if (i >= 0 && i < n) { $("th").value = i; draw(); }
+});
+$("best").onclick = () => { const r = compute(); $("th").value = r.splits.reduce((a, b) => (b.gain > a.gain ? b : a)).k; draw(); };
+$("reroll").onclick = () => { $("preset").value = "rand"; seed = Math.floor(Math.random() * 1e6) + 1; makeData(); draw(); };
+$("loss").onchange = $("preset").onchange = () => { makeData(); draw(); };
+$("th").oninput = $("lam").oninput = draw;
+window.addEventListener("resize", draw);
+makeData(); draw();
+</script>
+
+</body>
+</html>

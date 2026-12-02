@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LightGBM: 木を1本ずつ足していく</title>
+</head>
+<body>
+<style>
+  body { margin: 0; padding: 12px; background: #fff; color: #1f2937;
+         font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-size: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 8px; }
+  label { display: flex; align-items: center; gap: 6px; }
+  input[type=range] { width: 130px; }
+  canvas { width: 100%; display: block; border: 1px solid #e5e7eb; border-radius: 6px; margin-top: 6px; }
+  button { padding: 3px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+  .stat { margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .note { color: #6b7280; font-size: 12px; margin-top: 4px; }
+</style>
+
+<div class="row">
+  <label>木の本数 m <input id="m" type="range" min="0" max="150" value="0" step="1"> <span id="mv"></span></label>
+  <button id="play">▶ 再生</button>
+  <button id="reroll">データを引き直す</button>
+</div>
+<div class="row">
+  <label>η (learning_rate) <input id="eta" type="range" min="0.02" max="1" value="0.2" step="0.02"> <span id="etav"></span></label>
+  <label>num_leaves <input id="leaves" type="range" min="2" max="16" value="4" step="1"> <span id="leavesv"></span></label>
+  <label>λ <input id="lam" type="range" min="0" max="30" value="1" step="0.5"> <span id="lamv"></span></label>
+</div>
+
+<canvas id="c1" height="210"></canvas>
+<canvas id="c2" height="90"></canvas>
+<canvas id="c3" height="90"></canvas>
+<div class="stat" id="stat"></div>
+<div class="note">上：データ（灰）と予測 F<sub>m</sub>（青）、1 本前の F<sub>m−1</sub>（薄い青）。
+中：m 本目の木の葉の値 w<sub>q(x)</sub>（緑の階段、実際の更新はこれに η を掛けたもの）と、そのときの負の勾配 −g<sub>i</sub> = y<sub>i</sub> − F<sub>m−1</sub>(x<sub>i</sub>)（灰の点）。
+下：学習データでの損失 ½·mean(y − F)² の推移。</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let seed = 7;
+const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const randn = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const MIN_DATA = 3, MAXM = 150;
+let X = [], Y = [];
+
+function makeData() {
+  const n = 80; X = []; Y = [];
+  for (let i = 0; i < n; i++) X.push(rand());
+  X.sort((a, b) => a - b);
+  for (const x of X) Y.push(Math.sin(2 * Math.PI * x) + 0.6 * (x > 0.7 ? 1 : 0) + 0.25 * randn());
+}
+
+// 1 次元データ上の leaf-wise 木。葉はソート済みインデックスの区間 [s, e)
+function fitTree(g, h, numLeaves, lam) {
+  const n = g.length, cg = [0], ch = [0];
+  for (let i = 0; i < n; i++) { cg.push(cg[i] + g[i]); ch.push(ch[i] + h[i]); }
+  const score = (s, e) => { const G = cg[e] - cg[s], H = ch[e] - ch[s]; return G * G / (H + lam); };
+  const bestSplit = (s, e) => {
+    let best = { gain: 0, k: -1 };
+    for (let k = s + MIN_DATA; k <= e - MIN_DATA; k++) {
+      if (X[k] === X[k - 1]) continue;
+      const gain = 0.5 * (score(s, k) + score(k, e) - score(s, e));
+      if (gain > best.gain) best = { gain, k };
+    }
+    return best;
+  };
+  let leaves = [{ s: 0, e: n, sp: bestSplit(0, n) }];
+  while (leaves.length < numLeaves) {
+    let bi = -1;
+    leaves.forEach((l, i) => { if (l.sp.k >= 0 && (bi < 0 || l.sp.gain > leaves[bi].sp.gain)) bi = i; });
+    if (bi < 0) break;                       // 正のゲインを持つ分割がもうない
+    const l = leaves[bi], k = l.sp.k;
+    leaves.splice(bi, 1, { s: l.s, e: k, sp: bestSplit(l.s, k) }, { s: k, e: l.e, sp: bestSplit(k, l.e) });
+  }
+  return leaves.map(l => ({ s: l.s, e: l.e, w: -(cg[l.e] - cg[l.s]) / (ch[l.e] - ch[l.s] + lam) }));
+}
+
+let hist = [];  // hist[m] = { F, tree, negGrad, loss }
+function train() {
+  const eta = +$("eta").value, nl = +$("leaves").value, lam = +$("lam").value, n = X.length;
+  const ybar = Y.reduce((a, b) => a + b, 0) / n;
+  let F = X.map(() => ybar);
+  const lossOf = F => 0.5 * F.reduce((a, f, i) => a + (Y[i] - f) ** 2, 0) / n;
+  hist = [{ F: F.slice(), tree: null, negGrad: null, loss: lossOf(F) }];
+  for (let m = 1; m <= MAXM; m++) {
+    const g = F.map((f, i) => f - Y[i]), h = F.map(() => 1);
+    const tree = fitTree(g, h, nl, lam);
+    const step = new Array(n).fill(0);
+    for (const l of tree) for (let i = l.s; i < l.e; i++) step[i] = eta * l.w;
+    F = F.map((f, i) => f + step[i]);
+    hist.push({ F: F.slice(), tree: { leaves: tree, step }, negGrad: g.map(v => -v), loss: lossOf(F) });
+  }
+}
+
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = +cv.getAttribute("height");
+  cv.width = w * dpr; cv.height = hgt * dpr; cv.style.height = hgt + "px";
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, hgt); ctx.font = "11px sans-serif";
+  return { ctx, w, h: hgt };
+}
+const stepLine = (ctx, px, py, vals) => {
+  ctx.beginPath();
+  for (let i = 0; i < X.length; i++) {
+    const xl = i === 0 ? 0 : (X[i - 1] + X[i]) / 2, xr = i === X.length - 1 ? 1 : (X[i] + X[i + 1]) / 2;
+    if (i === 0) ctx.moveTo(px(xl), py(vals[i])); else ctx.lineTo(px(xl), py(vals[i]));
+    ctx.lineTo(px(xr), py(vals[i]));
+  }
+  ctx.stroke();
+};
+
+function draw() {
+  const m = +$("m").value, cur = hist[m];
+  $("mv").textContent = m; $("etav").textContent = (+$("eta").value).toFixed(2);
+  $("leavesv").textContent = $("leaves").value; $("lamv").textContent = (+$("lam").value).toFixed(1);
+  const pad = 30, px0 = w => x => pad + x * (w - pad - 8);
+
+  { const { ctx, w, h } = setupCanvas($("c1")), px = px0(w);
+    const ymin = Math.min(...Y) - 0.3, ymax = Math.max(...Y) + 0.3;
+    const py = y => h - 10 - (y - ymin) / (ymax - ymin) * (h - 20);
+    ctx.fillStyle = "#9ca3af";
+    X.forEach((x, i) => { ctx.beginPath(); ctx.arc(px(x), py(Y[i]), 3, 0, 2 * Math.PI); ctx.fill(); });
+    if (m > 0) { ctx.strokeStyle = "#93c5fd"; ctx.lineWidth = 2; stepLine(ctx, px, py, hist[m - 1].F); }
+    ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2.5; stepLine(ctx, px, py, cur.F); ctx.lineWidth = 1;
+    ctx.fillStyle = "#6b7280"; ctx.fillText(`F_${m}(x)`, 4, 11);
+  }
+  { const { ctx, w, h } = setupCanvas($("c2")), px = px0(w);
+    ctx.fillStyle = "#6b7280";
+    if (!cur.tree) { ctx.fillText("m = 0：初期値 F₀ = mean(y)。スライダーで木を足してください", 4, 14); }
+    else {
+      const ng = cur.negGrad, a = Math.max(...ng.map(Math.abs), 1e-9);
+      const py = y => h / 2 - y / a * (h / 2 - 8);
+      ctx.strokeStyle = "#e5e7eb"; ctx.beginPath(); ctx.moveTo(pad, py(0)); ctx.lineTo(w - 8, py(0)); ctx.stroke();
+      ctx.fillStyle = "#9ca3af";
+      X.forEach((x, i) => { ctx.beginPath(); ctx.arc(px(x), py(ng[i]), 2.5, 0, 2 * Math.PI); ctx.fill(); });
+      ctx.strokeStyle = "#10b981"; ctx.lineWidth = 2.5; stepLine(ctx, px, py, cur.tree.step.map(v => v / +$("eta").value)); ctx.lineWidth = 1;
+      ctx.fillStyle = "#6b7280"; ctx.fillText(`${m} 本目の木（葉 ${cur.tree.leaves.length} 枚）と −g`, 4, 11);
+    }
+  }
+  { const { ctx, w, h } = setupCanvas($("c3"));
+    const L = hist.map(d => d.loss), lmax = L[0], lmin = Math.min(...L);
+    const px = i => pad + i / MAXM * (w - pad - 8), py = v => h - 10 - (v - lmin) / (lmax - lmin + 1e-12) * (h - 22);
+    ctx.strokeStyle = "#6b7280"; ctx.beginPath(); L.forEach((v, i) => i ? ctx.lineTo(px(i), py(v)) : ctx.moveTo(px(i), py(v))); ctx.stroke();
+    ctx.fillStyle = "#2563eb"; ctx.beginPath(); ctx.arc(px(m), py(L[m]), 4, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = "#6b7280"; ctx.fillText("学習損失", 4, 11);
+  }
+  $("stat").textContent = `m = ${m}：学習損失 ${cur.loss.toFixed(4)}（初期 ${hist[0].loss.toFixed(4)}）`;
+}
+
+let timer = null;
+$("play").onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $("play").textContent = "▶ 再生"; return; }
+  if (+$("m").value >= MAXM) $("m").value = 0;
+  $("play").textContent = "■ 停止";
+  timer = setInterval(() => {
+    const v = +$("m").value + 1; $("m").value = v; draw();
+    if (v >= MAXM) $("play").onclick();
+  }, 80);
+};
+$("reroll").onclick = () => { seed = Math.floor(Math.random() * 1e6) + 1; makeData(); train(); draw(); };
+$("eta").oninput = $("leaves").oninput = $("lam").oninput = () => { train(); draw(); };
+$("m").oninput = draw;
+window.addEventListener("resize", draw);
+makeData(); train(); draw();
+</script>
+
+</body>
+</html>

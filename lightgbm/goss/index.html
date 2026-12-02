@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LightGBM: GOSS</title>
+</head>
+<body>
+<style>
+  body { margin: 0; padding: 12px; background: #fff; color: #1f2937;
+         font-family: -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; font-size: 14px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 8px; }
+  label { display: flex; align-items: center; gap: 6px; }
+  input[type=range] { width: 130px; }
+  canvas { width: 100%; display: block; border: 1px solid #e5e7eb; border-radius: 6px; margin-top: 6px; }
+  button { padding: 3px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+  table { border-collapse: collapse; margin-top: 8px; width: 100%; font-variant-numeric: tabular-nums; }
+  td, th { border: 1px solid #e5e7eb; padding: 3px 6px; text-align: right; }
+  th { background: #f9fafb; font-weight: 600; }
+  td:first-child, th:first-child { text-align: left; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
+  .note { color: #6b7280; font-size: 12px; margin-top: 4px; }
+</style>
+
+<div class="row">
+  <label>a (top_rate) <input id="a" type="range" min="0" max="0.6" value="0.2" step="0.05"> <span id="av"></span></label>
+  <label>b (other_rate) <input id="b" type="range" min="0.02" max="0.4" value="0.1" step="0.02"> <span id="bv"></span></label>
+  <label>勾配の分布
+    <select id="dist">
+      <option value="normal">正規分布 N(0.3, 1)</option>
+      <option value="heavy">裾が重い（t 分布 + 0.3）</option>
+    </select>
+  </label>
+</div>
+<div class="row">
+  <button id="once">1 回抽出</button>
+  <button id="many">500 回抽出して分布を見る</button>
+  <span id="info"></span>
+</div>
+
+<canvas id="c1" height="120"></canvas>
+<canvas id="c2" height="200"></canvas>
+<table>
+  <tr><th>推定量（左側の勾配和 G<sub>L</sub>）</th><th>平均</th><th>偏り</th><th>標準偏差</th><th>G̃<sub>L</sub>² の平均 / G<sub>L</sub>²</th></tr>
+  <tr><td><span class="sw" style="background:#2563eb"></span>GOSS（重み (1−a)/b あり）</td><td id="m0"></td><td id="b0"></td><td id="s0"></td><td id="q0"></td></tr>
+  <tr><td><span class="sw" style="background:#ef4444"></span>GOSS（重みなし）</td><td id="m1"></td><td id="b1"></td><td id="s1"></td><td id="q1"></td></tr>
+  <tr><td><span class="sw" style="background:#10b981"></span>一様抽出（同じ件数、重み 1/(a+b)）</td><td id="m2"></td><td id="b2"></td><td id="s2"></td><td id="q2"></td></tr>
+</table>
+<div class="note">上：|g| の大きい順に並べた全サンプル（間引いて表示）。青 = 必ず残す上位 a、橙 = 残りからランダムに選んだ b（学習ではこれらの g, h を (1−a)/b 倍して使う）、灰 = 捨てたサンプル。
+下：抽出を繰り返したときの G̃<sub>L</sub> の分布。黒線が全データで計算した真の G<sub>L</sub>。
+右端の列が 1 より大きいのは、G̃ が不偏でも E[G̃²] = G² + Var(G̃) となるためで、ゲインが「おおむね」不偏にとどまる理由です。</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let seed = 3;
+const rand = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const randn = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const N = 2000;
+let g = [], left = [], order = [], Gtrue = 0, results = null, lastPick = null;
+
+function makeData() {
+  seed = 3;
+  const heavy = $("dist").value === "heavy";
+  g = []; left = [];
+  for (let i = 0; i < N; i++) {
+    let v;
+    if (heavy) { let s = 0; for (let k = 0; k < 3; k++) s += randn() ** 2; v = randn() / Math.sqrt(s / 3); }
+    else v = randn();
+    g.push(v + 0.3); left.push(rand() < 0.4);
+  }
+  order = g.map((_, i) => i).sort((x, y) => Math.abs(g[y]) - Math.abs(g[x]));
+  Gtrue = g.reduce((acc, v, i) => acc + (left[i] ? v : 0), 0);
+  results = null; lastPick = null;
+}
+
+function sampleWithout(arr, k) {          // 部分 Fisher–Yates
+  const a = arr.slice();
+  for (let i = 0; i < k; i++) { const j = i + Math.floor(rand() * (a.length - i)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a.slice(0, k);
+}
+
+function trial() {
+  const a = +$("a").value, b = +$("b").value;
+  const nTop = Math.floor(a * N), nOther = Math.min(Math.floor(b * N), N - nTop);
+  const top = order.slice(0, nTop), picked = sampleWithout(order.slice(nTop), nOther);
+  const wt = nOther > 0 ? (1 - a) / b : 0;
+  let gw = 0, gu = 0;
+  for (const i of top) if (left[i]) { gw += g[i]; gu += g[i]; }
+  for (const i of picked) if (left[i]) { gw += wt * g[i]; gu += g[i]; }
+  const m = nTop + nOther, uni = sampleWithout(order, m);
+  let gr = 0; for (const i of uni) if (left[i]) gr += g[i] * N / m;
+  return { vals: [gw, gu, gr], top: new Set(top), picked: new Set(picked), wt };
+}
+
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = +cv.getAttribute("height");
+  cv.width = w * dpr; cv.height = hgt * dpr; cv.style.height = hgt + "px";
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, hgt); ctx.font = "11px sans-serif";
+  return { ctx, w, h: hgt };
+}
+const COLORS = ["#2563eb", "#ef4444", "#10b981"];
+
+function drawStrip() {
+  const { ctx, w, h } = setupCanvas($("c1"));
+  ctx.fillStyle = "#6b7280"; ctx.fillText("|g| の大きい順（1 回分の抽出）", 4, 11);
+  if (!lastPick) { ctx.fillText("「1 回抽出」を押してください", 4, 30); return; }
+  const step = 4, bars = Math.ceil(N / step), bw = (w - 8) / bars;
+  const gmax = Math.abs(g[order[Math.floor(N * 0.02)]]);   // 上位 2% で頭打ちにして見やすく
+  for (let r = 0; r < N; r += step) {
+    let col = "#e5e7eb";
+    for (let k = r; k < Math.min(r + step, N); k++) {
+      const i = order[k];
+      if (lastPick.top.has(i)) col = "#2563eb";
+      else if (lastPick.picked.has(i) && col !== "#2563eb") col = "#f59e0b";
+    }
+    const bh = Math.min(Math.abs(g[order[r]]) / gmax, 1) * (h - 22);
+    ctx.fillStyle = col; ctx.fillRect(4 + (r / step) * bw, h - 4 - Math.max(bh, 2), Math.max(bw - 0.5, 0.8), Math.max(bh, 2));
+  }
+}
+
+function drawHist() {
+  const { ctx, w, h } = setupCanvas($("c2")), pad = 10;
+  ctx.fillStyle = "#6b7280"; ctx.fillText("G̃_L の分布", 4, 11);
+  if (!results) { ctx.fillText("「500 回抽出」を押してください", 4, 30); return; }
+  const all = results.flat().concat([Gtrue]);
+  let lo = Math.min(...all), hi = Math.max(...all); const m = (hi - lo) * 0.05; lo -= m; hi += m;
+  const B = 50, px = v => pad + (v - lo) / (hi - lo) * (w - 2 * pad);
+  const counts = [0, 1, 2].map(k => { const c = new Array(B).fill(0);
+    results.forEach(r => c[Math.min(B - 1, Math.floor((r[k] - lo) / (hi - lo) * B))]++); return c; });
+  const cmax = Math.max(...counts.flat());
+  [0, 1, 2].forEach(k => {
+    ctx.globalAlpha = 0.45; ctx.fillStyle = COLORS[k];
+    counts[k].forEach((c, j) => { const bh = c / cmax * (h - 34);
+      ctx.fillRect(px(lo + j * (hi - lo) / B), h - 16 - bh, (w - 2 * pad) / B - 1, bh); });
+  });
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "#111827"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(px(Gtrue), 16); ctx.lineTo(px(Gtrue), h - 16); ctx.stroke(); ctx.lineWidth = 1;
+  ctx.fillStyle = "#111827"; ctx.fillText(`真の G_L = ${Gtrue.toFixed(1)}`, Math.min(px(Gtrue) + 4, w - 110), 26);
+  ctx.fillStyle = "#6b7280"; ctx.fillText(lo.toFixed(0), pad, h - 3); ctx.fillText(hi.toFixed(0), w - pad - 30, h - 3);
+}
+
+function updateTable() {
+  for (let k = 0; k < 3; k++) {
+    if (!results) { ["m", "b", "s", "q"].forEach(p => $(p + k).textContent = "–"); continue; }
+    const v = results.map(r => r[k]), mean = v.reduce((x, y) => x + y, 0) / v.length;
+    const sd = Math.sqrt(v.reduce((x, y) => x + (y - mean) ** 2, 0) / v.length);
+    const q = v.reduce((x, y) => x + y * y, 0) / v.length / (Gtrue * Gtrue);
+    $("m" + k).textContent = mean.toFixed(1); $("b" + k).textContent = (mean - Gtrue).toFixed(1);
+    $("s" + k).textContent = sd.toFixed(1); $("q" + k).textContent = q.toFixed(3);
+  }
+}
+
+function labels() {
+  const a = +$("a").value, b = +$("b").value;
+  $("av").textContent = a.toFixed(2); $("bv").textContent = b.toFixed(2);
+  $("info").textContent = `使うデータ ${(Math.min(a + b, 1) * 100).toFixed(0)}%、重み (1−a)/b = ${((1 - a) / b).toFixed(2)}`;
+}
+function redraw() { labels(); drawStrip(); drawHist(); updateTable(); }
+
+$("once").onclick = () => { lastPick = trial(); redraw(); };
+$("many").onclick = () => { results = []; for (let t = 0; t < 500; t++) { const r = trial(); results.push(r.vals); if (t === 0) lastPick = r; } redraw(); };
+$("a").oninput = $("b").oninput = () => { results = null; lastPick = null; redraw(); };
+$("dist").onchange = () => { makeData(); redraw(); };
+window.addEventListener("resize", redraw);
+makeData(); $("many").onclick();
+</script>
+
+</body>
+</html>
