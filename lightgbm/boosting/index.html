@@ -95,8 +95,10 @@ function train() {
 }
 
 function setupCanvas(cv) {
-  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = +cv.getAttribute("height");
-  cv.width = w * dpr; cv.height = hgt * dpr; cv.style.height = hgt + "px";
+  // 表示上の高さは最初の height 属性を data-h に一度だけ記録して使う（cv.height を上書きすると属性も変わるため）
+  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2), w = cv.clientWidth, hgt = +cv.dataset.h;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(hgt * dpr); cv.style.height = hgt + "px";
   const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, hgt); ctx.font = "11px sans-serif";
   return { ctx, w, h: hgt };
@@ -162,7 +164,9 @@ $("play").onclick = () => {
 $("reroll").onclick = () => { seed = Math.floor(Math.random() * 1e6) + 1; makeData(); train(); draw(); };
 $("eta").oninput = $("leaves").oninput = $("lam").oninput = () => { train(); draw(); };
 $("m").oninput = draw;
-window.addEventListener("resize", draw);
+// スマホではアドレスバーの出入りでも resize が来るので、幅が変わったときだけ描き直す
+let lastW = window.innerWidth;
+window.addEventListener("resize", () => { if (window.innerWidth !== lastW) { lastW = window.innerWidth; draw(); } });
 makeData(); train(); draw();
 </script>
 

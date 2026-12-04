@@ -93,8 +93,10 @@ function trial() {
 }
 
 function setupCanvas(cv) {
-  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, hgt = +cv.getAttribute("height");
-  cv.width = w * dpr; cv.height = hgt * dpr; cv.style.height = hgt + "px";
+  // 表示上の高さは最初の height 属性を data-h に一度だけ記録して使う（cv.height を上書きすると属性も変わるため）
+  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2), w = cv.clientWidth, hgt = +cv.dataset.h;
+  cv.width = Math.round(w * dpr); cv.height = Math.round(hgt * dpr); cv.style.height = hgt + "px";
   const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, hgt); ctx.font = "11px sans-serif";
   return { ctx, w, h: hgt };
@@ -163,7 +165,9 @@ $("once").onclick = () => { lastPick = trial(); redraw(); };
 $("many").onclick = () => { results = []; for (let t = 0; t < 500; t++) { const r = trial(); results.push(r.vals); if (t === 0) lastPick = r; } redraw(); };
 $("a").oninput = $("b").oninput = () => { results = null; lastPick = null; redraw(); };
 $("dist").onchange = () => { makeData(); redraw(); };
-window.addEventListener("resize", redraw);
+// スマホではアドレスバーの出入りでも resize が来るので、幅が変わったときだけ描き直す
+let lastW = window.innerWidth;
+window.addEventListener("resize", () => { if (window.innerWidth !== lastW) { lastW = window.innerWidth; redraw(); } });
 makeData(); $("many").onclick();
 </script>
 
